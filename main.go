@@ -531,7 +531,7 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 		if t.Protocol == "https" {
 			_, httpStatus, httpMS, httpErr = doHTTP(targetURL, targetIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, t.TCPTimeout, t.TLSTimeout, insecureSkip)
 		} else {
-			_, httpStatus, httpMS, httpErr = doHTTP3(targetURL, targetIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, insecureSkip)
+			_, httpStatus, httpMS, httpErr = doHTTP3(targetURL, t.Host, t.HTTPMethod, t.HTTPTimeout, insecureSkip)
 		}
 
 		event.HTTPMS = httpMS
@@ -644,7 +644,7 @@ func doHTTP(targetURL *url.URL, ip, host string, port int, method string, httpTi
 	return body, resp.StatusCode, dur, nil
 }
 
-func doHTTP3(targetURL *url.URL, ip, host string, port int, method string, timeout time.Duration, skipVerify bool) ([]byte, int, int64, error) {
+func doHTTP3(targetURL *url.URL, host string, method string, timeout time.Duration, skipVerify bool) ([]byte, int, int64, error) {
 	roundTripper := &http3.Transport{
 		TLSClientConfig: &tls.Config{
 			ServerName:         host,
