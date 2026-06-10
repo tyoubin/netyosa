@@ -1,13 +1,28 @@
 {
-  "endpoint_url": "https://doh.example.net/dns-query",
+  "targets": [
+    {
+      "name": "example-web",
+      "host": "example.com",
+      "port": 443,
+      "protocol": "https",
+      "interval": "10s",
+      "http_method": "GET",
+      "http_path": "/",
+      "expected_status": 200
+    },
+    {
+      "name": "example-tls",
+      "host": "example.com",
+      "port": 443,
+      "protocol": "tls",
+      "interval": "30s"
+    }
+  ],
   "interval": "10s",
   "resolve_timeout": "3s",
   "tcp_timeout": "3s",
   "tls_timeout": "4s",
   "http_timeout": "6s",
-  "query_name": "example.com",
-  "query_type": "A",
-  "expected_rcode": 0,
   "report_success": false,
   "insecure_skip_verify": false,
   "log_file": "./netyosa.jsonl"

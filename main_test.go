@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestDefaultConfig(t *testing.T) {
@@ -10,28 +11,11 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Interval != "10s" {
 		t.Errorf("expected interval 10s, got %s", cfg.Interval)
 	}
-	if cfg.QueryName != "example.com" {
-		t.Errorf("expected query name example.com, got %s", cfg.QueryName)
+	if cfg.ResolveTimeout != "3s" {
+		t.Errorf("expected resolve_timeout 3s, got %s", cfg.ResolveTimeout)
 	}
-}
-
-func TestApplyOverrides(t *testing.T) {
-	cfg := defaultConfig()
-	overrides := fileConfig{
-		EndpointURL: "https://dns.test/dns-query",
-		Interval:    "5s",
-	}
-	seen := map[string]bool{
-		"endpoint-url": true,
-		"interval":     true,
-	}
-	applyOverrides(&cfg, overrides, seen)
-
-	if cfg.EndpointURL != "https://dns.test/dns-query" {
-		t.Errorf("expected endpoint-url override, got %s", cfg.EndpointURL)
-	}
-	if cfg.Interval != "5s" {
-		t.Errorf("expected interval override, got %s", cfg.Interval)
+	if cfg.ReportSuccess {
+		t.Error("expected report_success false")
 	}
 }
 
@@ -40,118 +24,191 @@ func TestBuildRuntimeConfig(t *testing.T) {
 		name    string
 		cfg     fileConfig
 		wantErr bool
+		wantLen int
 	}{
 		{
-			name: "valid config",
+			name: "valid single target",
 			cfg: fileConfig{
-				EndpointURL: "https://dns.google/dns-query",
-				Protocol:    "https",
-				Interval:    "10s",
+				Targets: []targetFileConfig{
+					{Host: "example.com", Protocol: "https", Port: 443},
+				},
+				Interval: "10s",
 				ResolveTimeout: "3s",
 				TCPTimeout: "3s",
 				TLSTimeout: "4s",
 				HTTPTimeout: "6s",
-				QueryName: "example.com",
-				QueryType: "A",
 			},
 			wantErr: false,
+			wantLen: 1,
 		},
 		{
-			name: "missing endpoint",
+			name: "missing host",
 			cfg: fileConfig{
+				Targets: []targetFileConfig{
+					{Host: "", Protocol: "https"},
+				},
 				Interval: "10s",
+				ResolveTimeout: "3s",
+				TCPTimeout: "3s",
+				TLSTimeout: "4s",
+				HTTPTimeout: "6s",
 			},
 			wantErr: true,
 		},
 		{
 			name: "invalid protocol",
 			cfg: fileConfig{
-				EndpointURL: "http://dns.google/dns-query",
+				Targets: []targetFileConfig{
+					{Host: "example.com", Protocol: "quic"},
+				},
 				Interval: "10s",
+				ResolveTimeout: "3s",
+				TCPTimeout: "3s",
+				TLSTimeout: "4s",
+				HTTPTimeout: "6s",
 			},
 			wantErr: true,
 		},
 		{
-			name: "invalid interval",
+			name: "defaults applied",
 			cfg: fileConfig{
-				EndpointURL: "https://dns.google/dns-query",
-				Interval: "invalid",
+				Targets: []targetFileConfig{
+					{Host: "example.com"},
+				},
+				Interval: "10s",
+				ResolveTimeout: "3s",
+				TCPTimeout: "3s",
+				TLSTimeout: "4s",
+				HTTPTimeout: "6s",
 			},
-			wantErr: true,
+			wantErr: false,
+			wantLen: 1,
+		},
+		{
+			name: "default port by protocol",
+			cfg: fileConfig{
+				Targets: []targetFileConfig{
+					{Host: "example.com", Protocol: "tcp"},
+					{Host: "example.com", Protocol: "tls"},
+					{Host: "example.com", Protocol: "https"},
+					{Host: "example.com", Protocol: "h3"},
+				},
+				Interval: "10s",
+				ResolveTimeout: "3s",
+				TCPTimeout: "3s",
+				TLSTimeout: "4s",
+				HTTPTimeout: "6s",
+			},
+			wantErr: false,
+			wantLen: 4,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := buildRuntimeConfig(tt.cfg)
+			rc, err := buildRuntimeConfig(tt.cfg)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("buildRuntimeConfig() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if err == nil && len(rc.Targets) != tt.wantLen {
+				t.Errorf("expected %d targets, got %d", tt.wantLen, len(rc.Targets))
 			}
 		})
 	}
 }
 
-func TestDNSUtils(t *testing.T) {
-	t.Run("encodeDNSName", func(t *testing.T) {
-		name := "google.com"
-		encoded, err := encodeDNSName(name)
+func TestPickDur(t *testing.T) {
+	a := pickDur(5*time.Second, 10*time.Second, 1*time.Second)
+	if a != 5*time.Second {
+		t.Errorf("expected target priority: got %v", a)
+	}
+	b := pickDur(0, 10*time.Second, 1*time.Second)
+	if b != 10*time.Second {
+		t.Errorf("expected global fallback: got %v", b)
+	}
+	c := pickDur(0, 0, 1*time.Second)
+	if c != 1*time.Second {
+		t.Errorf("expected default fallback: got %v", c)
+	}
+}
+
+func TestBuildConfig(t *testing.T) {
+	t.Run("creates implicit target from CLI host", func(t *testing.T) {
+		cliTarget := targetFileConfig{
+			Host:     "test.example.com",
+			Port:     443,
+			Protocol: "https",
+		}
+		seen := map[string]bool{"host": true, "port": true, "protocol": true}
+
+		cfg, err := buildConfig(cliOptions{}, cliTarget, fileConfig{}, seen)
 		if err != nil {
-			t.Fatalf("encodeDNSName failed: %v", err)
+			t.Fatalf("buildConfig() error = %v", err)
 		}
-		// "google" (6) + "com" (3) + 0 = 6+1 + 3+1 + 1 = 12 bytes
-		if len(encoded) != 12 {
-			t.Errorf("expected length 12, got %d", len(encoded))
+		if len(cfg.Targets) != 1 {
+			t.Fatalf("expected 1 target, got %d", len(cfg.Targets))
+		}
+		if cfg.Targets[0].Host != "test.example.com" {
+			t.Errorf("expected host test.example.com, got %s", cfg.Targets[0].Host)
 		}
 	})
 
-	t.Run("dnsTypeToCode", func(t *testing.T) {
-		if code, _ := dnsTypeToCode("A"); code != 1 {
-			t.Errorf("expected A=1, got %d", code)
+	t.Run("applies global CLI overrides", func(t *testing.T) {
+		cliGlobal := fileConfig{
+			Interval:      "5s",
+			ReportSuccess: true,
 		}
-		if code, _ := dnsTypeToCode("AAAA"); code != 28 {
-			t.Errorf("expected AAAA=28, got %d", code)
+		seen := map[string]bool{"interval": true, "report-success": true}
+
+		cfg, err := buildConfig(cliOptions{}, targetFileConfig{}, cliGlobal, seen)
+		if err != nil {
+			t.Fatalf("buildConfig() error = %v", err)
+		}
+		if cfg.Interval != "5s" {
+			t.Errorf("expected interval 5s, got %s", cfg.Interval)
+		}
+		if !cfg.ReportSuccess {
+			t.Error("expected report_success true")
 		}
 	})
 }
 
-func TestClassification(t *testing.T) {
-	t.Run("classifyDialFailure", func(t *testing.T) {
-		if layer := classifyDialFailure(fmt.Errorf("no route to host")); layer != "layer3" {
-			t.Errorf("expected layer3, got %s", layer)
-		}
-		if layer := classifyDialFailure(fmt.Errorf("connection refused")); layer != "layer4" {
-			t.Errorf("expected layer4, got %s", layer)
-		}
-	})
-
-	t.Run("classifyHTTPFailure", func(t *testing.T) {
-		if layer := classifyHTTPFailure(fmt.Errorf("x509: certificate signed by unknown authority")); layer != "layer5" {
-			t.Errorf("expected layer5, got %s", layer)
-		}
-		if layer := classifyHTTPFailure(fmt.Errorf("network is unreachable")); layer != "layer3" {
-			t.Errorf("expected layer3, got %s", layer)
-		}
-		if layer := classifyHTTPFailure(fmt.Errorf("connect: connection timed out")); layer != "layer4" {
-			t.Errorf("expected layer4, got %s", layer)
-		}
-		if layer := classifyHTTPFailure(fmt.Errorf("unexpected response")); layer != "layer7" {
-			t.Errorf("expected layer7, got %s", layer)
-		}
-	})
+func TestClassificationDialFailure(t *testing.T) {
+	if layer := classifyDialFailure(fmt.Errorf("no route to host")); layer != "layer3" {
+		t.Errorf("expected layer3, got %s", layer)
+	}
+	if layer := classifyDialFailure(fmt.Errorf("connection refused")); layer != "layer4" {
+		t.Errorf("expected layer4, got %s", layer)
+	}
 }
 
-func TestUtils(t *testing.T) {
-	t.Run("dedupeStrings", func(t *testing.T) {
-		in := []string{"a", "b", "a", "c", "b"}
-		out := dedupeStrings(in)
-		if len(out) != 3 {
-			t.Errorf("expected length 3, got %d", len(out))
-		}
-	})
+func TestClassificationHTTPFailure(t *testing.T) {
+	if layer := classifyHTTPFailure(fmt.Errorf("x509: certificate signed by unknown authority")); layer != "layer5" {
+		t.Errorf("expected layer5, got %s", layer)
+	}
+	if layer := classifyHTTPFailure(fmt.Errorf("network is unreachable")); layer != "layer3" {
+		t.Errorf("expected layer3, got %s", layer)
+	}
+	if layer := classifyHTTPFailure(fmt.Errorf("connect: connection timed out")); layer != "layer4" {
+		t.Errorf("expected layer4, got %s", layer)
+	}
+	if layer := classifyHTTPFailure(fmt.Errorf("unexpected response")); layer != "layer7" {
+		t.Errorf("expected layer7, got %s", layer)
+	}
+}
 
-	t.Run("minDuration", func(t *testing.T) {
-		// Since minDuration was removed from main.go during the bootstrap removal,
-		// we should either add it back or remove this test.
-		// Looking at the code, it's no longer used.
-	})
+func TestFail(t *testing.T) {
+	start := time.Now()
+	event := probeEvent{Status: "ok"}
+	event = fail(event, "layer4", "connection refused", start)
+	if event.Status != "fail" {
+		t.Errorf("expected status fail, got %s", event.Status)
+	}
+	if event.FailureLayer != "layer4" {
+		t.Errorf("expected failure_layer layer4, got %s", event.FailureLayer)
+	}
+	if event.Error != "connection refused" {
+		t.Errorf("expected error msg, got %s", event.Error)
+	}
 }
