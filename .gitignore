@@ -1,0 +1,26 @@
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+netyosa
+
+# Test binary, built with `go test -c`
+*.test
+
+# Output of the go vet tool, saved to a file.
+vet.out
+
+# Dependency directories
+vendor/
+
+# IDEs
+.idea/
+.vscode/
+
+# Custom ignores
+netyosa.jsonl
+config.json
+
+.DS_Store
