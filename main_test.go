@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -175,10 +177,10 @@ func TestBuildConfig(t *testing.T) {
 }
 
 func TestClassificationDialFailure(t *testing.T) {
-	if layer := classifyDialFailure(fmt.Errorf("no route to host")); layer != "layer3" {
+	if layer := classifyDialFailure(&net.OpError{Op: "dial", Err: syscall.ENETUNREACH}); layer != "layer3" {
 		t.Errorf("expected layer3, got %s", layer)
 	}
-	if layer := classifyDialFailure(fmt.Errorf("connection refused")); layer != "layer4" {
+	if layer := classifyDialFailure(&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}); layer != "layer4" {
 		t.Errorf("expected layer4, got %s", layer)
 	}
 }
@@ -187,10 +189,10 @@ func TestClassificationHTTPFailure(t *testing.T) {
 	if layer := classifyHTTPFailure(fmt.Errorf("x509: certificate signed by unknown authority")); layer != "layer5" {
 		t.Errorf("expected layer5, got %s", layer)
 	}
-	if layer := classifyHTTPFailure(fmt.Errorf("network is unreachable")); layer != "layer3" {
+	if layer := classifyHTTPFailure(&net.OpError{Op: "dial", Err: syscall.ENETUNREACH}); layer != "layer3" {
 		t.Errorf("expected layer3, got %s", layer)
 	}
-	if layer := classifyHTTPFailure(fmt.Errorf("connect: connection timed out")); layer != "layer4" {
+	if layer := classifyHTTPFailure(&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}); layer != "layer4" {
 		t.Errorf("expected layer4, got %s", layer)
 	}
 	if layer := classifyHTTPFailure(fmt.Errorf("unexpected response")); layer != "layer7" {

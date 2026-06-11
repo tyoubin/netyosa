@@ -484,7 +484,7 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 		HTTPPath:   t.HTTPPath,
 	}
 
-	targetIP, resolvedIPs, resolveMS, resolveErr := resolveTarget(t)
+	_, resolvedIPs, resolveMS, resolveErr := resolveTarget(t)
 	event.ResolveMS = resolveMS
 	if len(resolvedIPs) > 0 {
 		event.ResolvedIPs = resolvedIPs
@@ -492,19 +492,36 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 	if resolveErr != nil {
 		return fail(event, "layer3", fmt.Sprintf("dns resolution failed: %v", resolveErr), start)
 	}
-	event.SelectedIP = targetIP
 
-	if t.Protocol == "tcp" || t.Protocol == "tls" || t.Protocol == "https" {
-		tcpMS, tcpErr := checkTCP(targetIP, t.Port, t.TCPTimeout)
-		event.TCPConnectMS = tcpMS
-		if tcpErr != nil {
-			layer := classifyDialFailure(tcpErr)
-			return fail(event, layer, fmt.Sprintf("tcp connect failed: %v", tcpErr), start)
+	var successfulIP string
+	var tcpErr error
+	var tcpMS int64
+
+	// Try all resolved IPs (Dual-stack / Happy Eyeballs)
+	for _, ip := range resolvedIPs {
+		successfulIP = ip
+		if t.Protocol == "tcp" || t.Protocol == "tls" || t.Protocol == "https" {
+			tcpMS, tcpErr = checkTCP(ip, t.Port, t.TCPTimeout)
+			if tcpErr == nil {
+				break // TCP connection successful
+			}
+		} else {
+			// If not TCP-based (e.g. maybe pure UDP), skip TCP check
+			tcpErr = nil
+			break
 		}
 	}
 
+	event.SelectedIP = successfulIP
+	event.TCPConnectMS = tcpMS
+
+	if tcpErr != nil {
+		layer := classifyDialFailure(tcpErr)
+		return fail(event, layer, fmt.Sprintf("tcp connect failed: %v", tcpErr), start)
+	}
+
 	if t.Protocol == "tls" || t.Protocol == "https" {
-		tlsInfo, tlsMS, tlsErr := checkTLS(targetIP, t.Host, t.Port, t.TLSTimeout, insecureSkip)
+		tlsInfo, tlsMS, tlsErr := checkTLS(successfulIP, t.Host, t.Port, t.TLSTimeout, insecureSkip)
 		event.TLSHandshakeMS = tlsMS
 		if tlsErr != nil {
 			return fail(event, "layer5", fmt.Sprintf("tls handshake failed: %v", tlsErr), start)
@@ -529,7 +546,7 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 		}
 
 		if t.Protocol == "https" {
-			_, httpStatus, httpMS, httpErr = doHTTP(targetURL, targetIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, t.TCPTimeout, t.TLSTimeout, insecureSkip)
+			_, httpStatus, httpMS, httpErr = doHTTP(targetURL, successfulIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, t.TCPTimeout, t.TLSTimeout, insecureSkip)
 		} else {
 			_, httpStatus, httpMS, httpErr = doHTTP3(targetURL, t.Host, t.HTTPMethod, t.HTTPTimeout, insecureSkip)
 		}
@@ -682,28 +699,49 @@ func doHTTP3(targetURL *url.URL, host string, method string, timeout time.Durati
 // ---------- classification ----------
 
 func classifyDialFailure(err error) string {
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "network is unreachable") ||
-		strings.Contains(msg, "no route to host") ||
-		strings.Contains(msg, "host is down") {
-		return "layer3"
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if errors.Is(opErr.Err, syscall.ENETUNREACH) ||
+			errors.Is(opErr.Err, syscall.EHOSTUNREACH) {
+			return "layer3"
+		}
+		if errors.Is(opErr.Err, syscall.ECONNREFUSED) {
+			return "layer4"
+		}
 	}
-	return "layer4"
+	
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "layer4"
+	}
+
+	return "layer4" // Default to layer 4 for generic failures
 }
 
 func classifyHTTPFailure(err error) string {
+	// TLS/x509 errors are harder to detect by type, so string matching remains a fallback, 
+	// but we can at least improve the layer 3/4 detection.
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "x509") || strings.Contains(msg, "tls") {
 		return "layer5"
 	}
-	if strings.Contains(msg, "network is unreachable") ||
-		strings.Contains(msg, "no route to host") ||
-		strings.Contains(msg, "host is down") {
-		return "layer3"
+
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		if errors.Is(opErr.Err, syscall.ENETUNREACH) ||
+			errors.Is(opErr.Err, syscall.EHOSTUNREACH) {
+			return "layer3"
+		}
+		if errors.Is(opErr.Err, syscall.ECONNREFUSED) {
+			return "layer4"
+		}
 	}
-	if strings.Contains(msg, "dial tcp") || strings.Contains(msg, "connect:") {
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "layer4"
 	}
+	
 	return "layer7"
 }
 
