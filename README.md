@@ -102,38 +102,3 @@ Each probe emits one JSON line (failures only by default; set `report_success=tr
 ```
 
 Successful probes include TLS details (version, cipher, ALPN, cert expiry) and HTTP timing/status.
-
-## Service Setup
-
-### systemd
-
-```
-[Unit]
-Description=netyosa
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-ExecStart=/usr/local/bin/netyosa --config /etc/netyosa/config.json
-Restart=always
-RestartSec=2
-User=nobody
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### macOS (launchd)
-
-Create a plist in `~/Library/LaunchAgents/` pointing to the binary and config, then:
-
-```bash
-launchctl load ~/Library/LaunchAgents/net.example.netyosa.plist
-```
-
-### OpenWrt
-
-```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -o netyosa-openwrt .
-```
