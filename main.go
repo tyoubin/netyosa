@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -133,11 +134,13 @@ func main() {
 		}
 	}()
 
+	out := newEventWriter(logW)
+
 	if opts.Once {
 		for i := range runCfg.Targets {
 			event := runProbe(&runCfg.Targets[i], runCfg.InsecureSkipVerify)
 			if event.Status == "fail" || runCfg.ReportSuccess {
-				writeEvent(event, logW)
+				out.write(event)
 			}
 		}
 		return
@@ -146,15 +149,20 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var wg sync.WaitGroup
 	for i := range runCfg.Targets {
-		go runLoop(ctx, &runCfg.Targets[i], runCfg.InsecureSkipVerify, runCfg.ReportSuccess, logW)
+		wg.Add(1)
+		go func(t *runtimeTarget) {
+			defer wg.Done()
+			runLoop(ctx, t, runCfg.InsecureSkipVerify, runCfg.ReportSuccess, out)
+		}(&runCfg.Targets[i])
 	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	cancel()
-	time.Sleep(200 * time.Millisecond)
+	wg.Wait()
 }
 
 func parseFlags() (cliOptions, targetFileConfig, fileConfig, map[string]bool) {
@@ -237,18 +245,6 @@ func buildConfig(opts cliOptions, cliTarget targetFileConfig, cliGlobal fileConf
 	}
 
 	return cfg, nil
-}
-
-func defaultConfig() fileConfig {
-	return fileConfig{
-		Interval:           "10s",
-		ResolveTimeout:     "3s",
-		TCPTimeout:         "3s",
-		TLSTimeout:         "4s",
-		HTTPTimeout:        "6s",
-		ReportSuccess:      false,
-		InsecureSkipVerify: false,
-	}
 }
 
 func buildRuntimeConfig(cfg fileConfig) (runtimeConfig, error) {
@@ -392,16 +388,6 @@ func parseDur(s, field string) (time.Duration, error) {
 	return d, nil
 }
 
-func pickDur(target, global, def time.Duration) time.Duration {
-	if target > 0 {
-		return target
-	}
-	if global > 0 {
-		return global
-	}
-	return def
-}
-
 func durOrDefault(s, fallback string) time.Duration {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -418,6 +404,17 @@ func durOrDefault(s, fallback string) time.Duration {
 
 // ---------- logging / output ----------
 
+// eventWriter serializes JSONL writes so concurrent probes do not interleave lines.
+type eventWriter struct {
+	mu   sync.Mutex
+	out  io.Writer // usually os.Stdout
+	logW io.Writer // optional append-only file; may be nil
+}
+
+func newEventWriter(logW io.Writer) *eventWriter {
+	return &eventWriter{out: os.Stdout, logW: logW}
+}
+
 func openLogWriter(path string) (*os.File, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -426,15 +423,18 @@ func openLogWriter(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 }
 
-func writeEvent(event probeEvent, logW io.Writer) {
+func (w *eventWriter) write(event probeEvent) {
 	line, err := json.Marshal(event)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "json marshal failed: %v\n", err)
 		return
 	}
-	fmt.Println(string(line))
-	if logW != nil {
-		_, _ = logW.Write(append(line, '\n'))
+	line = append(line, '\n')
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.out.Write(line)
+	if w.logW != nil {
+		_, _ = w.logW.Write(line)
 	}
 }
 
@@ -445,11 +445,11 @@ func exitf(format string, args ...any) {
 
 // ---------- probe loop ----------
 
-func runLoop(ctx context.Context, t *runtimeTarget, insecureSkip, reportSuccess bool, logW io.Writer) {
+func runLoop(ctx context.Context, t *runtimeTarget, insecureSkip, reportSuccess bool, out *eventWriter) {
 	probe := func() {
 		event := runProbe(t, insecureSkip)
 		if event.Status == "fail" || reportSuccess {
-			writeEvent(event, logW)
+			out.write(event)
 		}
 	}
 
@@ -493,35 +493,36 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 		return fail(event, "layer3", fmt.Sprintf("dns resolution failed: %v", resolveErr), start)
 	}
 
-	var successfulIP string
+	var selectedIP string
 	var tcpErr error
 	var tcpMS int64
 
-	// Try all resolved IPs (Dual-stack / Happy Eyeballs)
-	for _, ip := range resolvedIPs {
-		successfulIP = ip
-		if t.Protocol == "tcp" || t.Protocol == "tls" || t.Protocol == "https" {
+	// TCP-based protocols: try resolved IPs in order until one connects.
+	// (Sequential fallback, not Happy Eyeballs racing.)
+	if t.Protocol == "tcp" || t.Protocol == "tls" || t.Protocol == "https" {
+		for _, ip := range resolvedIPs {
+			selectedIP = ip
 			tcpMS, tcpErr = checkTCP(ip, t.Port, t.TCPTimeout)
 			if tcpErr == nil {
-				break // TCP connection successful
+				break
 			}
-		} else {
-			// If not TCP-based (e.g. maybe pure UDP), skip TCP check
-			tcpErr = nil
-			break
 		}
+		event.SelectedIP = selectedIP
+		event.TCPConnectMS = tcpMS
+		if tcpErr != nil {
+			layer := classifyDialFailure(tcpErr)
+			return fail(event, layer, fmt.Sprintf("tcp connect failed: %v", tcpErr), start)
+		}
+	} else {
+		// h3 (QUIC/UDP): no TCP check; remember first resolved IP for reporting.
+		selectedIP = resolvedIPs[0]
+		event.SelectedIP = selectedIP
 	}
 
-	event.SelectedIP = successfulIP
-	event.TCPConnectMS = tcpMS
-
-	if tcpErr != nil {
-		layer := classifyDialFailure(tcpErr)
-		return fail(event, layer, fmt.Sprintf("tcp connect failed: %v", tcpErr), start)
-	}
-
+	// Separate TLS probe so layer5 failures are isolated from HTTP.
+	// https probes will dial/handshake again in doHTTP — intentional.
 	if t.Protocol == "tls" || t.Protocol == "https" {
-		tlsInfo, tlsMS, tlsErr := checkTLS(successfulIP, t.Host, t.Port, t.TLSTimeout, insecureSkip)
+		tlsInfo, tlsMS, tlsErr := checkTLS(selectedIP, t.Host, t.Port, t.TLSTimeout, insecureSkip)
 		event.TLSHandshakeMS = tlsMS
 		if tlsErr != nil {
 			return fail(event, "layer5", fmt.Sprintf("tls handshake failed: %v", tlsErr), start)
@@ -546,7 +547,7 @@ func runProbe(t *runtimeTarget, insecureSkip bool) probeEvent {
 		}
 
 		if t.Protocol == "https" {
-			_, httpStatus, httpMS, httpErr = doHTTP(targetURL, successfulIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, t.TCPTimeout, t.TLSTimeout, insecureSkip)
+			_, httpStatus, httpMS, httpErr = doHTTP(targetURL, selectedIP, t.Host, t.Port, t.HTTPMethod, t.HTTPTimeout, t.TCPTimeout, t.TLSTimeout, insecureSkip)
 		} else {
 			_, httpStatus, httpMS, httpErr = doHTTP3(targetURL, t.Host, t.HTTPMethod, t.HTTPTimeout, insecureSkip)
 		}
@@ -709,20 +710,23 @@ func classifyDialFailure(err error) string {
 			return "layer4"
 		}
 	}
-	
+
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "layer4"
 	}
 
-	return "layer4" // Default to layer 4 for generic failures
+	return "layer4"
 }
 
 func classifyHTTPFailure(err error) string {
-	// TLS/x509 errors are harder to detect by type, so string matching remains a fallback, 
-	// but we can at least improve the layer 3/4 detection.
+	var certErr *tls.CertificateVerificationError
+	if errors.As(err, &certErr) {
+		return "layer5"
+	}
+	// Wrapped TLS/x509 errors often lose typed identity; message match is the fallback.
 	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "x509") || strings.Contains(msg, "tls") {
+	if strings.Contains(msg, "x509") || strings.Contains(msg, "tls:") || strings.Contains(msg, "certificate") {
 		return "layer5"
 	}
 
@@ -741,7 +745,7 @@ func classifyHTTPFailure(err error) string {
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "layer4"
 	}
-	
+
 	return "layer7"
 }
 

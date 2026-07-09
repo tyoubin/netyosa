@@ -81,6 +81,12 @@ Create an implicit target from CLI (adds to any config targets):
 --host, --port, --protocol, --name, --http-method, --http-path, --expected-status
 ```
 
+## Behavior notes
+
+- TCP/TLS/HTTPS try resolved IPs **in order** until one connects (simple sequential fallback, not Happy Eyeballs).
+- For `https`/`tls`, TLS is checked on its own connection so a handshake failure is reported as `layer5` before HTTP. HTTPS then performs a second full request (another dial + handshake). That double work is intentional.
+- Continuous mode runs one loop per target; log/stdout lines are serialized so concurrent probes do not interleave JSON.
+
 ## Output
 
 Each probe emits one JSON line (failures only by default; set `report_success=true` for all):
