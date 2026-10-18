@@ -1,11 +1,17 @@
 # Netyosa
 
-Multi-target network layer debugger. Probes one or more endpoints and reports which layer is failing:
+Given an `http(s)` URL, tell which stage of the request is failing.
 
-- `layer3` — DNS resolution / routing / reachability
-- `layer4` — TCP connect fails
-- `layer5` — TLS handshake / certificate validation fails
-- `layer7` — HTTP response status mismatch or request failure
+Stages are reported in the order they are attempted:
+
+| Stage  | Meaning                                             |
+|--------|-----------------------------------------------------|
+| `dns`  | hostname could not be resolved                      |
+| `tcp`  | TCP connection to the host:port could not be opened |
+| `tls`  | TLS handshake / certificate validation failed       |
+| `http` | request failed or the server returned a 4xx/5xx     |
+
+That's the whole tool. No config file, no flags, no log file.
 
 ## Build
 
@@ -13,98 +19,72 @@ Multi-target network layer debugger. Probes one or more endpoints and reports wh
 go build -o netyosa .
 ```
 
-## Quick Start
+## Usage
 
 ```bash
-# Single probe via CLI
-./netyosa --host example.com --port 443 --protocol https --once
-
-# Multi-target from config (continuous)
-./netyosa --config config.json
-
-# Run all targets once
-./netyosa --config config.json --once
+netyosa https://example.com/
 ```
 
-## Config
+The scheme is optional and defaults to `https`:
 
-```json
-{
-  "targets": [
-    {
-      "name": "my-service",
-      "host": "api.example.com",
-      "port": 443,
-      "protocol": "https",
-      "http_path": "/health",
-      "expected_status": 200
-    },
-    {
-      "name": "db-check",
-      "host": "db.example.com",
-      "port": 5432,
-      "protocol": "tcp"
-    }
-  ],
-  "interval": "10s",
-  "resolve_timeout": "3s",
-  "tcp_timeout": "3s",
-  "tls_timeout": "4s",
-  "http_timeout": "6s",
-  "report_success": false,
-  "insecure_skip_verify": false,
-  "log_file": "./netyosa.jsonl"
-}
+```bash
+netyosa example.com        # same as https://example.com
+netyosa http://example.com/
 ```
 
-## Protocols
+It probes immediately, then repeats every 10 seconds until you press Ctrl-C.
+Redirect stdout if you want to keep a record:
 
-| Protocol | Checks                     | Default port |
-|----------|----------------------------|--------------|
-| `tcp`    | DNS resolve + TCP connect  | 80           |
-| `tls`    | DNS + TCP + TLS handshake  | 443          |
-| `https`  | DNS + TCP + TLS + HTTP GET | 443          |
-| `h3`     | DNS + HTTP/3 (QUIC) GET    | 443          |
-
-## CLI
-
-Global defaults (overridable per-target in config via CLI):
-
+```bash
+netyosa https://example.com/ > probe.jsonl
 ```
---interval, --resolve-timeout, --tcp-timeout, --tls-timeout, --http-timeout
---report-success, --insecure-skip-verify, --log-file
-```
-
-Create an implicit target from CLI (adds to any config targets):
-
-```
---host, --port, --protocol, --name, --http-method, --http-path, --expected-status
-```
-
-## Behavior notes
-
-- TCP/TLS/HTTPS try resolved IPs **in order** until one connects (simple sequential fallback, not Happy Eyeballs).
-- For `https`/`tls`, TLS is checked on its own connection so a handshake failure is reported as `layer5` before HTTP. HTTPS then performs a second full request (another dial + handshake). That double work is intentional.
-- Continuous mode runs one loop per target; log/stdout lines are serialized so concurrent probes do not interleave JSON.
 
 ## Output
 
-Each probe emits one JSON line (failures only by default; set `report_success=true` for all):
+One JSON line per probe.
+
+Success:
 
 ```json
 {
-  "timestamp": "2026-02-28T03:10:11.123456Z",
-  "target_name": "my-service",
-  "status": "fail",
-  "failure_layer": "layer4",
-  "error": "tcp connect failed: dial tcp 203.0.113.10:443: connect: connection refused",
-  "target_host": "api.example.com",
-  "target_port": 443,
-  "protocol": "https",
-  "selected_ip": "203.0.113.10",
-  "tcp_connect_ms": 3002,
-  "total_ms": 3003
+  "timestamp": "2026-10-18T03:10:11.123456Z",
+  "url": "https://example.com/",
+  "status": "ok",
+  "dns_ms": 3,
+  "tcp_connect_ms": 12,
+  "tls_handshake_ms": 40,
+  "http_ms": 55,
+  "total_ms": 58,
+  "http_status": 200,
+  "tls_version": "TLS1.3"
 }
 ```
 
-Successful probes include TLS details (version, cipher, ALPN, cert expiry) and HTTP timing/status.
+Failure — `failed_stage` names the broken link in the chain:
+
+```json
+{
+  "timestamp": "2026-10-18T03:10:21.456789Z",
+  "url": "https://example.com/",
+  "status": "fail",
+  "failed_stage": "tls",
+  "error": "tls: failed to verify certificate: x509: certificate has expired or is not yet valid",
+  "dns_ms": 3,
+  "tcp_connect_ms": 12,
+  "total_ms": 21
+}
+```
+
+## Timing
+
+Both are fixed constants in `main.go` and use common-sense values:
+
+- probe deadline: `10s`
+- repeat interval: `10s`
+
+TLS certificates are always verified (no skip option).
+
+Proxies are honored from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`),
+just like `curl` or Go's default HTTP client. When a proxy is used, name
+resolution for the target happens at the proxy, so the `dns` stage measures the
+proxy connection instead.

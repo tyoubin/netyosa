@@ -19,8 +19,4 @@ vendor/
 .idea/
 .vscode/
 
-# Custom ignores
-netyosa.jsonl
-config.json
-
 .DS_Store
